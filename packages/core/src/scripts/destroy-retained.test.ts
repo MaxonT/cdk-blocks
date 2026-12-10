@@ -2,9 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import assert from 'node:assert';
-import { describe, it } from 'node:test';
+import { describe, it, mock } from 'node:test';
+import type { CloudFormationClient } from '@aws-sdk/client-cloudformation';
+import type { S3Client } from '@aws-sdk/client-s3';
 
-import { findStackId, retainedByDestroy, retainedResourcesNote } from './destroy.js';
+import { findStackId, productionDestroyDeps, retainedByDestroy, retainedResourcesNote } from './destroy.js';
+import { log } from './log.js';
 import { runDestroyWithRetries } from './sandbox.js';
 
 type Command = { constructor: { name: string }; input: { StackName?: string; NextToken?: string } };
@@ -134,6 +137,81 @@ describe('retained resources after a destroy', () => {
 });
 
 describe('runDestroyWithRetries afterDestroy', () => {
+	it('skips absent stacks but warns when their ids cannot be read', async () => {
+		const cfn = {
+			async send(command: unknown) {
+				const { input } = command as Command;
+				if (input.StackName === 'absent') {
+					throw Object.assign(new Error('Stack does not exist'), { name: 'ValidationError' });
+				}
+				throw Object.assign(new Error('not authorized'), { name: 'AccessDenied' });
+			},
+		} as unknown as CloudFormationClient;
+		const stacks = ['absent', 'denied'].map((name) => ({
+			id: name, selector: name, stackName: name, region: 'us-east-1', account: '1', dependencies: [],
+		}));
+		const deps = productionDestroyDeps(
+			{ cdkAppPath: 'cdk.ts', projectRoot: '/app' }, {},
+			{ assemblyDir: '/app/out', stacks, account: '1' },
+			{ cfnFor: () => cfn, s3: {} as S3Client },
+		);
+		const warnings: string[] = [];
+		const warn = mock.method(log, 'warn', (...args: unknown[]) => { warnings.push(args.join(' ')); });
+		try {
+			await deps.beforeAttempt?.();
+			await deps.afterDestroy?.();
+		} finally {
+			warn.mock.restore();
+		}
+		assert.doesNotMatch(warnings.join('\n'), /absent/);
+		assert.match(warnings.join('\n'), /denied/);
+	});
+
+	it('reports resources retained in an earlier attempt, including from a stack already deleted', async () => {
+		let attempt = 0;
+		const cfn = {
+			async send(command: unknown) {
+				const { constructor: type, input } = command as Command;
+				const name = input.StackName as string;
+				const stack = name.endsWith('/gone') ? 'gone' : name.endsWith('/app') ? 'app' : name;
+				if (attempt > 0 && stack === 'gone' && name === 'gone') {
+					throw Object.assign(new Error('Stack does not exist'), { name: 'ValidationError' });
+				}
+				if (type.name === 'DescribeStacksCommand') return { Stacks: [{ StackId: `arn/${stack}` }] };
+				const marker = ev(`${stack}-before`, {});
+				const old = bucket('old', 'old-bucket');
+				return { StackEvents: attempt === 0 ? [marker, old] : [
+					stack === 'app' ? table('new', 'retained-table') : bucket('new', 'retained-bucket'), marker, old,
+				] };
+			},
+		} as unknown as CloudFormationClient;
+		const stacks = ['app', 'gone'].map((name) => ({
+			id: name, selector: name, stackName: name, region: 'us-east-1', account: '1', dependencies: [],
+		}));
+		const deps = productionDestroyDeps(
+			{ cdkAppPath: 'cdk.ts', projectRoot: '/app' }, {},
+			{ assemblyDir: '/app/out', stacks, account: '1' },
+			{ cfnFor: () => cfn, s3: {} as S3Client },
+		);
+		const output: string[] = [];
+		const log = mock.method(console, 'log', (...args: unknown[]) => { output.push(args.join(' ')); });
+		try {
+			await runDestroyWithRetries({
+				...deps,
+				runDestroy: () => { if (++attempt === 1) throw new Error('retry'); },
+				isThrottled: async () => false,
+				emptyBuckets: async () => {},
+				sleep: async () => {},
+				retryDelays: [0],
+			});
+		} finally {
+			log.mock.restore();
+		}
+		assert.match(output.join('\n'), /retained-table/);
+		assert.match(output.join('\n'), /retained-bucket/);
+		assert.doesNotMatch(output.join('\n'), /old-bucket/);
+	});
+
 	async function run(afterDestroy: () => Promise<void>, runDestroy: () => void = () => {}) {
 		const logs: string[] = [];
 		const orig = console.log;
