@@ -55,6 +55,11 @@ export interface DescribeStacksClient {
   send(command: unknown): Promise<unknown>;
 }
 
+function isMissingStack(error: unknown): boolean {
+  const { name, message } = error instanceof Error ? error : { name: '', message: String(error) };
+  return name === 'ValidationError' && /does not exist/.test(message);
+}
+
 /**
  * Whether CloudFormation has a stack named `stackName`: `false` only for the
  * `ValidationError` "Stack with id … does not exist"; `undefined` when the
@@ -70,8 +75,7 @@ export async function stackExists(
     await cfn.send(describeStacks(stackName));
     return true;
   } catch (error) {
-    const { name, message } = error instanceof Error ? error : { name: '', message: String(error) };
-    return name === 'ValidationError' && /does not exist/.test(message) ? false : undefined;
+    return isMissingStack(error) ? false : undefined;
   }
 }
 
@@ -92,14 +96,19 @@ const RETAINED_EVENT_PAGES = 30;
  * by id, so the id has to be read before the destroy.
  */
 export async function findStackId(cfn: DescribeStacksClient, stackName: string): Promise<string | undefined> {
+  return (await lookupStackId(cfn, stackName)) ?? undefined;
+}
+
+/** Null means the stack is absent; undefined means the lookup failed. */
+async function lookupStackId(cfn: DescribeStacksClient, stackName: string): Promise<string | null | undefined> {
   try {
     const { DescribeStacksCommand } = await import('@aws-sdk/client-cloudformation');
     const res = (await cfn.send(new DescribeStacksCommand({ StackName: stackName }))) as {
       Stacks?: Array<{ StackId?: string }>;
     };
     return res.Stacks?.[0]?.StackId;
-  } catch {
-    return undefined;
+  } catch (error) {
+    return isMissingStack(error) ? null : undefined;
   }
 }
 
@@ -186,11 +195,13 @@ export function retainedResourcesNote(resources: readonly RetainedResource[]): s
 export async function stackIdsBeforeDestroy(
   stacks: AssemblyStack[],
   cfnFor: (region: string | undefined) => DescribeStacksClient,
+  absentStacks?: Set<string>,
 ): Promise<Map<string, string>> {
   const ids = new Map<string, string>();
   for (const stack of stacks) {
-    const id = await findStackId(cfnFor(stack.region), stack.stackName);
+    const id = await lookupStackId(cfnFor(stack.region), stack.stackName);
     if (id) ids.set(stackEventsKey(stack), id);
+    else if (id === null) absentStacks?.add(stackEventsKey(stack));
   }
   return ids;
 }
@@ -207,10 +218,12 @@ export async function reportRetainedResources(
   cfnFor: (region: string | undefined) => DescribeStacksClient,
   eventsBefore: ReadonlyMap<string, string>,
   stackIds: ReadonlyMap<string, string>,
+  absentStacks: ReadonlySet<string> = new Set(),
 ): Promise<void> {
   const resources: RetainedResource[] = [];
   for (const stack of stacks) {
     const key = stackEventsKey(stack);
+    if (absentStacks.has(key)) continue;
     const stackId = stackIds.get(key);
     if (!stackId) {
       log.warn(`  ⚠️  could not read the id of ${stack.stackName} before the destroy: resources it kept are not listed`);
@@ -584,13 +597,18 @@ export function productionDestroyDeps(
       .map(({ stackName, region }) => ({ stackName, region }));
   let eventsBefore: ReadonlyMap<string, string> = new Map();
   let stackIdsBefore: ReadonlyMap<string, string> = new Map();
+  let firstEventsBefore: ReadonlyMap<string, string> | undefined;
+  const absentStacks = new Set<string>();
   return {
     beforeAttempt: async () => {
       eventsBefore = await snapshotStackEvents(listStacks(), clients.cfnFor);
-      stackIdsBefore = await stackIdsBeforeDestroy(listStacks(), clients.cfnFor);
+      if (!firstEventsBefore) {
+        firstEventsBefore = eventsBefore;
+        stackIdsBefore = await stackIdsBeforeDestroy(listStacks(), clients.cfnFor, absentStacks);
+      }
     },
-    // What the stacks kept after a successful attempt: only events newer than the marker read before it.
-    afterDestroy: () => reportRetainedResources(listStacks(), clients.cfnFor, eventsBefore, stackIdsBefore),
+    // Include all attempts, while bucket cleanup uses the current attempt's marker.
+    afterDestroy: () => reportRetainedResources(listStacks(), clients.cfnFor, firstEventsBefore ?? new Map(), stackIdsBefore, absentStacks),
     runDestroy: () => cdkOutput.run('npx', cdkArgs, { cwd: options.projectRoot, env: cdkEnv, deferSignals: true }),
     printRetainedOutput: () => cdkOutput.printRetained(),
     attemptOutput: () => cdkOutput.lastRunOutput(),

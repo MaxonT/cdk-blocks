@@ -1,0 +1,35 @@
+name: retained resource retry tests
+on:
+  push:
+    branches: ["tmp/ci-*"]
+permissions:
+  contents: read
+jobs:
+  core:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: npm run build
+      - name: Verify regression tests fail on the original code
+        shell: bash
+        run: |
+          git show 86f9ccedd75a63276eb20ed3b6fe23d40f543bae:packages/core/src/scripts/destroy.ts > packages/core/src/scripts/destroy.ts
+          npm run build -w packages/core
+          set +e
+          npm run test -w packages/core > /tmp/baseline.log 2>&1
+          status=$?
+          set -e
+          cat /tmp/baseline.log
+          test "$status" -ne 0
+          grep -F 'not ok' /tmp/baseline.log | grep -F 'skips absent stacks but warns'
+          grep -F 'not ok' /tmp/baseline.log | grep -F 'reports resources retained in an earlier attempt'
+      - name: Verify fix with the core test suite
+        run: |
+          git checkout HEAD -- packages/core/src/scripts/destroy.ts
+          npm run build -w packages/core
+          npm run test -w packages/core
